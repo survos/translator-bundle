@@ -133,4 +133,15 @@ final class LectoEngineTest extends TestCase
         self::assertContains('X-RapidAPI-Key: k3y', $calls[0]['headers']);
         self::assertContains('X-RapidAPI-Host: lecto-translation.p.rapidapi.com', $calls[0]['headers']);
     }
+
+    #[Test]
+    public function capabilitiesListEveryLanguagePairForApps(): void
+    {
+        $pairs = (new LectoEngine(new MockHttpClient(), 'lecto'))->capabilities()->meta['languagePairs'];
+
+        self::assertCount(91, $pairs);
+        self::assertContains('en', $pairs['es']);
+        self::assertContains('pt-br', $pairs['en'], 'lowercase, as apps compare codes');
+        self::assertNotContains('es', $pairs['es'], 'no pair to itself');
+    }
 }

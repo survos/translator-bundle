@@ -45,6 +45,18 @@ final readonly class LectoEngine implements TranslatorEngineInterface
         'business' => 7500,
     ];
 
+    /**
+     * The languages Lecto translates, each both as source and target (GET /v1/translate/languages,
+     * 2026-11-30: 91 codes, every one support_source and support_target).
+     */
+    public const LANGUAGES = [
+        'af', 'am', 'ar', 'az', 'be', 'bg', 'bn', 'bs', 'ca', 'ceb', 'cs', 'cy', 'da', 'de', 'el', 'en', 'es', 'et', 'fa',
+        'fi', 'fr', 'fy', 'ga', 'gd', 'gl', 'gu', 'ha', 'he', 'hi', 'hr', 'ht', 'hu', 'hy', 'id', 'ig', 'is', 'it', 'ja',
+        'ka', 'kk', 'km', 'kn', 'ko', 'lb', 'lo', 'lt', 'lv', 'mg', 'mk', 'ml', 'mn', 'mr', 'ms', 'my', 'ne', 'nl', 'no',
+        'or', 'pa', 'pl', 'ps', 'pt', 'pt-BR', 'pt-PT', 'ro', 'ru', 'sd', 'si', 'sk', 'sl', 'so', 'sq', 'sr', 'su', 'sv',
+        'sw', 'ta', 'th', 'tl', 'tr', 'uk', 'ur', 'uz', 'vi', 'xh', 'yi', 'yo', 'zh', 'zh-CN', 'zh-TW', 'zu',
+    ];
+
     private int $maxCharsPerRequest;
 
     public function __construct(
@@ -70,8 +82,25 @@ final readonly class LectoEngine implements TranslatorEngineInterface
             supportsGlossary: false, // per-request glossaries only, via extra['dictionaries'] (v2); no stored glossary ids
             supportsHtml: true,
             maxCharsPerRequest: $this->maxCharsPerRequest,
-            meta: ['multiTarget' => true],
+            meta: ['multiTarget' => true, 'languagePairs' => self::languagePairs()],
         );
+    }
+
+    /**
+     * Every supported language to every other, lowercase (how apps such as lingua compare codes; lang()
+     * restores the region case for the API).
+     *
+     * @return array<string, list<string>>
+     */
+    public static function languagePairs(): array
+    {
+        $codes = array_map('strtolower', self::LANGUAGES);
+        $pairs = [];
+        foreach ($codes as $source) {
+            $pairs[$source] = array_values(array_diff($codes, [$source]));
+        }
+
+        return $pairs;
     }
 
     public function translate(TranslationRequest $req): TranslationResult
