@@ -1,0 +1,262 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Survos\TranslatorBundle\Engine;
+
+use Psr\Cache\CacheItemPoolInterface;
+use Survos\TranslatorBundle\Contract\TranslatorEngineInterface;
+use Survos\TranslatorBundle\Exception\EngineHttpException;
+use Survos\TranslatorBundle\Model\EngineCapabilities;
+use Survos\TranslatorBundle\Model\LanguageDetectionResult;
+use Survos\TranslatorBundle\Model\TranslationBatchRequest;
+use Survos\TranslatorBundle\Model\TranslationBatchResult;
+use Survos\TranslatorBundle\Model\TranslationRequest;
+use Survos\TranslatorBundle\Model\TranslationResult;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+
+/**
+ * Lecto Translation API (https://lecto.ai/docs, spec: github.com/lecto-ai/docs/swagger.yaml).
+ *
+ *   POST /v1/translate/text  {texts: [], to: [], from?}  ->  {from, translated_characters, translations: [{to, translated: []}]}
+ *   POST /v2/translate/text  same, plus context / notes[] / formality / dictionaries[] (LLM-backed)
+ *   POST /v1/detect/text     {texts: []}                 ->  {detected_languages: []}
+ *
+ * Every plan caps the characters per request (1000 on pay-as-you-go up to 7500 on Business), so
+ * translateBatch() packs texts into as few requests as that cap allows instead of sending one
+ * request per text or one oversized request the API would reject. A single text longer than the
+ * cap is sent on its own and the API decides.
+ *
+ * v2 is used only when the request's `extra` carries a v2 field (context, notes, formality,
+ * dictionaries); plain requests stay on v1. 429/5xx retries happen in the scoped HttpClient
+ * (RateLimitAwareRetryStrategy), not here.
+ */
+final readonly class LectoEngine implements TranslatorEngineInterface
+{
+    public const DEFAULT_BASE_URI = 'https://api.lecto.ai';
+
+    /** Characters per request for each plan on lecto.ai/pricing (Nov 2026). */
+    public const PLAN_MAX_CHARS = [
+        'payg' => 1000,
+        'flexible' => 1000,
+        'sandbox' => 2000,
+        'growth' => 5000,
+        'business' => 7500,
+    ];
+
+    private const V2_FIELDS = ['context', 'notes', 'formality', 'dictionaries'];
+
+    private int $maxCharsPerRequest;
+
+    public function __construct(
+        private HttpClientInterface $client, // scoped client, base_uri https://api.lecto.ai
+        private string $name,
+        private ?string $apiKey = null,
+        private ?CacheItemPoolInterface $cache = null,
+        private int $defaultTtl = 0,
+        private string $baseUriForKey = '',
+        ?string $plan = null,
+    ) {
+        $this->maxCharsPerRequest = self::PLAN_MAX_CHARS[strtolower((string) $plan)] ?? self::PLAN_MAX_CHARS['payg'];
+    }
+
+    public function getName(): string
+    {
+        return $this->name;
+    }
+
+    public function capabilities(): EngineCapabilities
+    {
+        return new EngineCapabilities(
+            supportsGlossary: false, // per-request glossaries only, via extra['dictionaries'] (v2); no stored glossary ids
+            supportsHtml: true,
+            maxCharsPerRequest: $this->maxCharsPerRequest,
+            meta: ['multiTarget' => true],
+        );
+    }
+
+    public function translate(TranslationRequest $req): TranslationResult
+    {
+        $result = $this->translateBatch(new TranslationBatchRequest(
+            texts: [$req->text],
+            source: $req->source,
+            target: $req->target,
+            html: $req->html,
+            extra: $req->extra,
+        ));
+
+        return new TranslationResult(
+            translatedText: $result->translatedTexts[0] ?? '',
+            detectedSource: $result->detectedSource,
+            meta: $result->meta,
+        );
+    }
+
+    public function translateBatch(TranslationBatchRequest $req): TranslationBatchResult
+    {
+        $texts = array_values($req->texts);
+        if ([] === $texts) {
+            return new TranslationBatchResult([], $req->source, ['engine' => $this->name, 'requests' => 0]);
+        }
+
+        $extra = $req->extra;
+        // notes[] is parallel to texts, so it must be split along the same chunk boundaries.
+        $notes = isset($extra['notes']) && \is_array($extra['notes']) ? array_values($extra['notes']) : null;
+        unset($extra['notes']);
+        $path = $this->usesV2($req->extra) ? '/v2/translate/text' : '/v1/translate/text';
+
+        $translated = [];
+        $characters = 0;
+        $detected = null;
+        $requests = 0;
+        foreach ($this->chunk($texts) as [$offset, $chunk]) {
+            $body = ['texts' => $chunk, 'to' => [self::lang($req->target)]];
+            if ('' !== $req->source && 'auto' !== strtolower($req->source)) {
+                $body['from'] = self::lang($req->source);
+            }
+            if (null !== $notes) {
+                $body['notes'] = array_slice($notes, $offset, \count($chunk));
+            }
+            $body += $extra;
+
+            $data = $this->cached($path, $body);
+            ++$requests;
+
+            $list = $data['translations'][0]['translated'] ?? null;
+            if (!\is_array($list) || \count($list) !== \count($chunk)) {
+                throw new EngineHttpException(502, sprintf('Lecto returned %d translations for %d texts.', \is_array($list) ? \count($list) : 0, \count($chunk)));
+            }
+            foreach ($list as $t) {
+                $translated[] = (string) $t;
+            }
+            $characters += (int) ($data['translated_characters'] ?? 0);
+            $detected ??= isset($data['from']) ? (string) $data['from'] : null;
+        }
+
+        return new TranslationBatchResult(
+            translatedTexts: $translated,
+            detectedSource: $detected ?? $req->source,
+            meta: [
+                'engine' => $this->name,
+                'translated_characters' => $characters,
+                'requests' => $requests,
+            ],
+        );
+    }
+
+    public function detect(string $text): LanguageDetectionResult
+    {
+        $data = $this->cached('/v1/detect/text', ['texts' => [$text]]);
+
+        return new LanguageDetectionResult(
+            language: (string) ($data['detected_languages'][0] ?? 'und'),
+            confidence: 0.0, // Lecto does not return a confidence
+            meta: ['engine' => $this->name],
+        );
+    }
+
+    /**
+     * Packs texts, in order, into chunks whose total length stays under the plan's cap.
+     *
+     * @param list<string> $texts
+     *
+     * @return iterable<array{int, list<string>}> [offset into $texts, chunk]
+     */
+    private function chunk(array $texts): iterable
+    {
+        $chunk = [];
+        $size = 0;
+        $offset = 0;
+        foreach ($texts as $i => $text) {
+            $len = mb_strlen($text);
+            if ([] !== $chunk && $size + $len > $this->maxCharsPerRequest) {
+                yield [$offset, $chunk];
+                $chunk = [];
+                $size = 0;
+                $offset = $i;
+            }
+            $chunk[] = $text;
+            $size += $len;
+        }
+        if ([] !== $chunk) {
+            yield [$offset, $chunk];
+        }
+    }
+
+    /** @param array<string,mixed> $extra */
+    private function usesV2(array $extra): bool
+    {
+        return [] !== array_intersect(self::V2_FIELDS, array_keys($extra));
+    }
+
+    /** Lecto wants ISO-639-1 or BCP-47 with a hyphen: en, pt-BR, zh-TW. */
+    private static function lang(string $code): string
+    {
+        $parts = explode('-', str_replace('_', '-', trim($code)), 2);
+        $parts[0] = strtolower($parts[0]);
+
+        return implode('-', $parts);
+    }
+
+    /** @return array<string,string> */
+    private function headers(): array
+    {
+        if (null === $this->apiKey || '' === $this->apiKey) {
+            return [];
+        }
+        // The same API is sold through RapidAPI under a different host and header.
+        if (str_contains($this->baseUriForKey, 'rapidapi.com')) {
+            return [
+                'X-RapidAPI-Key' => $this->apiKey,
+                'X-RapidAPI-Host' => (string) parse_url($this->baseUriForKey, \PHP_URL_HOST),
+            ];
+        }
+
+        return ['X-API-Key' => $this->apiKey];
+    }
+
+    /**
+     * @param array<string,mixed> $body
+     *
+     * @return array<mixed>
+     */
+    private function cached(string $path, array $body): array
+    {
+        if (!$this->cache instanceof CacheItemPoolInterface) {
+            return $this->post($path, $body);
+        }
+        $key = 'survos.translator.lecto.'.hash('xxh3', json_encode([$this->name, $this->baseUriForKey, $path, $body], \JSON_THROW_ON_ERROR));
+        $item = $this->cache->getItem($key);
+        if ($item->isHit() && \is_array($value = $item->get())) {
+            return $value;
+        }
+        $data = $this->post($path, $body);
+        $item->set($data);
+        if ($this->defaultTtl > 0) {
+            $item->expiresAfter($this->defaultTtl);
+        }
+        $this->cache->save($item);
+
+        return $data;
+    }
+
+    /**
+     * @param array<string,mixed> $body
+     *
+     * @return array<mixed>
+     */
+    private function post(string $path, array $body): array
+    {
+        $resp = $this->client->request('POST', $path, [
+            'headers' => $this->headers() + ['Accept' => 'application/json'],
+            'json' => $body,
+        ]);
+        $status = $resp->getStatusCode();
+        if ($status >= 400) {
+            $retryAfter = $resp->getHeaders(false)['retry-after'][0] ?? null;
+            throw new EngineHttpException($status, $resp->getContent(false), is_numeric($retryAfter) ? max(1, (int) $retryAfter) : null);
+        }
+
+        return $resp->toArray();
+    }
+}

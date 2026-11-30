@@ -13,6 +13,7 @@ use Survos\TranslatorBundle\Command\TranslatorTestCommand;
 use Survos\TranslatorBundle\Engine\DeepLEngine;
 use Survos\TranslatorBundle\Engine\GoogleTranslateEngine;
 use Survos\TranslatorBundle\Engine\InProcessEngine;
+use Survos\TranslatorBundle\Engine\LectoEngine;
 use Survos\TranslatorBundle\Engine\LibreTranslateEngine;
 use Survos\TranslatorBundle\Retry\RateLimitAwareRetryStrategy;
 use Survos\TranslatorBundle\Service\TranslatorManager;
@@ -75,6 +76,12 @@ Configure one or more named engines. Examples (commented-out):
       #   type: google
       #   api_key: '%env(GOOGLE_TRANSLATE_KEY)%'
 
+      # Lecto (API key REQUIRED; plan sets the characters packed into each request)
+      # lecto:
+      #   type: lecto
+      #   plan: business        # payg | flexible | sandbox | growth | business
+      #   api_key: '%env(LECTO_API_KEY)%'
+
       # Bing (API key REQUIRED; region often required; host can be inferred in the engine)
       # bing_global:
       #   type: bing
@@ -92,9 +99,9 @@ INFO)
                     ->arrayPrototype()
                         ->children()
                             ->enumNode('type')
-                                ->values(['libre', 'bing', 'deepl', 'google', 'bergamot'])
+                                ->values(['libre', 'bing', 'deepl', 'google', 'lecto', 'bergamot'])
                                 ->isRequired()
-                                ->info('Provider. API key is REQUIRED for deepl/google/bing; optional for libre. "bergamot" runs a model in this process and needs "home".')
+                                ->info('Provider. API key is REQUIRED for deepl/google/bing/lecto; optional for libre. "bergamot" runs a model in this process and needs "home".')
                             ->end()
                             ->scalarNode('home')
                                 ->defaultNull()
@@ -123,7 +130,7 @@ INFO)
                             ->end()
                             ->scalarNode('plan')
                                 ->defaultNull()
-                                ->info('For DeepL: "free" or "pro". Determines default host if base_uri is not set.')
+                                ->info('DeepL: "free" or "pro" (picks the host when base_uri is not set). Lecto: payg, flexible, sandbox, growth or business (sets the characters per request).')
                             ->end()
                         ->end()
                     ->end()
@@ -198,6 +205,7 @@ INFO)
                 ? 'https://api.deepl.com'
                 : 'https://api-free.deepl.com',
             'google' => 'https://translation.googleapis.com',
+            'lecto' => LectoEngine::DEFAULT_BASE_URI,
             default => '', // libre (self-hosted) and unknown types must set base_uri explicitly
         };
     }
@@ -286,11 +294,24 @@ INFO)
                         (string) $baseUri,
                     ])
                     ->setPublic(false);
+            } elseif ('lecto' === $type) {
+                $engineId = sprintf('survos.translator.engine.%s', $name);
+                $builder->register($engineId, LectoEngine::class)
+                    ->setArguments([
+                        $clientRef,
+                        $name,
+                        $cfg['api_key'] ?? null,
+                        $cacheRef,
+                        $defaultTtl,
+                        (string) $baseUri,
+                        $cfg['plan'] ?? null,
+                    ])
+                    ->setPublic(false);
             } elseif ('bergamot' === $type) {
                 $fallback = $cfg['fallback'] ?? null;
                 if (null !== $fallback) {
                     $fallbackType = $config['engines'][$fallback]['type'] ?? null;
-                    if ($fallback === $name || !\in_array($fallbackType, ['libre', 'deepl', 'google', 'bergamot'], true)) {
+                    if ($fallback === $name || !\in_array($fallbackType, ['libre', 'deepl', 'google', 'lecto', 'bergamot'], true)) {
                         throw new InvalidConfigurationException(sprintf('survos_translator.engines.%s.fallback must name another configured engine, got "%s".', $name, $fallback));
                     }
                 }
