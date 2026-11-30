@@ -87,8 +87,9 @@ survos_translator:
 `type: lecto` calls the [Lecto Translation API](https://lecto.ai/docs) (`https://api.lecto.ai`, `X-API-Key`).
 Each Lecto plan caps the characters per request (payg/flexible 1000, sandbox 2000, growth 5000,
 business 7500); `plan` sets that cap, and `translateBatch()` packs texts into as few requests as fit.
-Passing any of `context`, `notes` (one per text), `formality` or `dictionaries` in the request's
-`extra` sends it to the LLM-backed `/v2/translate/text` instead of `/v1`. A `base_uri` on
+Translation uses the LLM-backed `/v2/translate/text`; `context`, `notes` (one per text), `formality`
+and `dictionaries` in the request's `extra` are passed through. v2 bills 100 characters per request on
+top of the text. A `base_uri` on
 `*.rapidapi.com` switches to RapidAPI's headers. Result `meta` carries `translated_characters`
 and `requests` for cost tracking.
 

@@ -39,7 +39,7 @@ final class LectoEngineTest extends TestCase
 
         self::assertSame('HOLA', $result->translatedText);
         self::assertSame('es', $result->detectedSource);
-        self::assertSame('https://api.lecto.ai/v1/translate/text', $calls[0]['url']);
+        self::assertSame('https://api.lecto.ai/v2/translate/text', $calls[0]['url']);
         self::assertSame(['texts' => ['hola'], 'to' => ['pt-BR'], 'from' => 'es'], $calls[0]['body']);
         self::assertContains('X-API-Key: k3y', $calls[0]['headers']);
     }
@@ -82,7 +82,7 @@ final class LectoEngineTest extends TestCase
     }
 
     #[Test]
-    public function v2FieldsSwitchEndpointAndNotesFollowTheChunks(): void
+    public function v2FieldsPassThroughAndNotesFollowTheChunks(): void
     {
         $calls = [];
         $engine = new LectoEngine(self::echoServer($calls), 'lecto', plan: 'payg');

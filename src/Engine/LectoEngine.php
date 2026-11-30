@@ -18,8 +18,8 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 /**
  * Lecto Translation API (https://lecto.ai/docs, spec: github.com/lecto-ai/docs/swagger.yaml).
  *
- *   POST /v1/translate/text  {texts: [], to: [], from?}  ->  {from, translated_characters, translations: [{to, translated: []}]}
- *   POST /v2/translate/text  same, plus context / notes[] / formality / dictionaries[] (LLM-backed)
+ *   POST /v2/translate/text  {texts: [], to: [], from?, context?, notes?, formality?, dictionaries?}
+ *                            ->  {from, translated_characters, translations: [{to, translated: []}]}
  *   POST /v1/detect/text     {texts: []}                 ->  {detected_languages: []}
  *
  * Every plan caps the characters per request (1000 on pay-as-you-go up to 7500 on Business), so
@@ -27,8 +27,9 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  * request per text or one oversized request the API would reject. A single text longer than the
  * cap is sent on its own and the API decides.
  *
- * v2 is used only when the request's `extra` carries a v2 field (context, notes, formality,
- * dictionaries); plain requests stay on v1. 429/5xx retries happen in the scoped HttpClient
+ * Translation always uses the LLM-backed v2 endpoint; pass context, notes (one per text),
+ * formality and dictionaries through the request's `extra`. v2 bills a fixed 100 characters per
+ * request on top of the text, so packing batches matters. 429/5xx retries happen in the scoped HttpClient
  * (RateLimitAwareRetryStrategy), not here.
  */
 final readonly class LectoEngine implements TranslatorEngineInterface
@@ -43,8 +44,6 @@ final readonly class LectoEngine implements TranslatorEngineInterface
         'growth' => 5000,
         'business' => 7500,
     ];
-
-    private const V2_FIELDS = ['context', 'notes', 'formality', 'dictionaries'];
 
     private int $maxCharsPerRequest;
 
@@ -103,7 +102,7 @@ final readonly class LectoEngine implements TranslatorEngineInterface
         // notes[] is parallel to texts, so it must be split along the same chunk boundaries.
         $notes = isset($extra['notes']) && \is_array($extra['notes']) ? array_values($extra['notes']) : null;
         unset($extra['notes']);
-        $path = $this->usesV2($req->extra) ? '/v2/translate/text' : '/v1/translate/text';
+        $path = '/v2/translate/text';
 
         $translated = [];
         $characters = 0;
@@ -181,12 +180,6 @@ final readonly class LectoEngine implements TranslatorEngineInterface
         if ([] !== $chunk) {
             yield [$offset, $chunk];
         }
-    }
-
-    /** @param array<string,mixed> $extra */
-    private function usesV2(array $extra): bool
-    {
-        return [] !== array_intersect(self::V2_FIELDS, array_keys($extra));
     }
 
     /** Lecto wants ISO-639-1 or BCP-47 with a hyphen: en, pt-BR, zh-TW. */
