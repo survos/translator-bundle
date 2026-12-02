@@ -27,14 +27,23 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  * request per text or one oversized request the API would reject. A single text longer than the
  * cap is sent on its own and the API decides.
  *
- * Translation always uses the LLM-backed v2 endpoint; pass context, notes (one per text),
- * formality and dictionaries through the request's `extra`. v2 bills a fixed 100 characters per
- * request on top of the text, so packing batches matters. 429/5xx retries happen in the scoped HttpClient
- * (RateLimitAwareRetryStrategy), not here.
+ *   POST /v1/translate/text  {texts: [], to: [], from?}  ->  same response shape as v2
+ *
+ * Two APIs, chosen per configured engine (`api`):
+ * - v2 (default): LLM-backed and context-aware; pass context, notes (one per text), formality and
+ *   dictionaries through the request's `extra`. Bills a fixed 100 characters per request on top of the
+ *   text, so packing batches matters. Meant for short strings such as facet labels: when `v2MaxChars`
+ *   is set, a longer text is sent through v1 instead, in the same batch, and merged back in order.
+ * - v1: plain machine translation, no per-request surcharge; for long text such as descriptions.
+ *   v2-only extras are not sent to it.
+ *
+ * 429/5xx retries happen in the scoped HttpClient (RateLimitAwareRetryStrategy), not here.
  */
 final readonly class LectoEngine implements TranslatorEngineInterface
 {
     public const DEFAULT_BASE_URI = 'https://api.lecto.ai';
+    public const API_V1 = 'v1';
+    public const API_V2 = 'v2';
 
     /** Characters per request for each plan on lecto.ai/pricing (Nov 2026). */
     public const PLAN_MAX_CHARS = [
@@ -67,8 +76,14 @@ final readonly class LectoEngine implements TranslatorEngineInterface
         private int $defaultTtl = 0,
         private string $baseUriForKey = '',
         ?string $plan = null,
+        private string $api = self::API_V2,
+        /** v2 only: texts longer than this go through v1 instead. Null sends everything through v2. */
+        private ?int $v2MaxChars = null,
     ) {
         $this->maxCharsPerRequest = self::PLAN_MAX_CHARS[strtolower((string) $plan)] ?? self::PLAN_MAX_CHARS['payg'];
+        if (!\in_array($api, [self::API_V1, self::API_V2], true)) {
+            throw new \InvalidArgumentException(sprintf('Lecto api must be "v1" or "v2", got "%s".', $api));
+        }
     }
 
     public function getName(): string
@@ -131,43 +146,63 @@ final readonly class LectoEngine implements TranslatorEngineInterface
         // notes[] is parallel to texts, so it must be split along the same chunk boundaries.
         $notes = isset($extra['notes']) && \is_array($extra['notes']) ? array_values($extra['notes']) : null;
         unset($extra['notes']);
-        $path = '/v2/translate/text';
+
+        // Route each text, keeping its position: v1 engines send everything through v1; v2 engines
+        // send what fits through v2 and the long tail through v1.
+        $routes = [self::API_V1 => [], self::API_V2 => []];
+        foreach ($texts as $i => $text) {
+            $fitsV2 = null === $this->v2MaxChars || mb_strlen($text) <= $this->v2MaxChars;
+            $api = self::API_V2 === $this->api && $fitsV2 ? self::API_V2 : self::API_V1;
+            $routes[$api][$i] = $text;
+        }
 
         $translated = [];
         $characters = 0;
         $detected = null;
-        $requests = 0;
-        foreach ($this->chunk($texts) as [$offset, $chunk]) {
-            $body = ['texts' => $chunk, 'to' => [self::lang($req->target)]];
-            if ('' !== $req->source && 'auto' !== strtolower($req->source)) {
-                $body['from'] = self::lang($req->source);
+        $requests = [self::API_V1 => 0, self::API_V2 => 0];
+        foreach ($routes as $api => $routed) {
+            if ([] === $routed) {
+                continue;
             }
-            if (null !== $notes) {
-                $body['notes'] = array_slice($notes, $offset, \count($chunk));
-            }
-            $body += $extra;
+            $positions = array_keys($routed);
+            foreach ($this->chunk(array_values($routed)) as [$offset, $chunk]) {
+                $body = ['texts' => $chunk, 'to' => [self::lang($req->target)]];
+                if ('' !== $req->source && 'auto' !== strtolower($req->source)) {
+                    $body['from'] = self::lang($req->source);
+                }
+                if (self::API_V2 === $api) {
+                    if (null !== $notes) {
+                        $body['notes'] = array_map(static fn (int $p) => $notes[$p] ?? '', array_slice($positions, $offset, \count($chunk)));
+                    }
+                    $body += $extra;
+                }
 
-            $data = $this->cached($path, $body);
-            ++$requests;
+                $data = $this->cached('/'.$api.'/translate/text', $body);
+                ++$requests[$api];
 
-            $list = $data['translations'][0]['translated'] ?? null;
-            if (!\is_array($list) || \count($list) !== \count($chunk)) {
-                throw new EngineHttpException(502, sprintf('Lecto returned %d translations for %d texts.', \is_array($list) ? \count($list) : 0, \count($chunk)));
+                $list = $data['translations'][0]['translated'] ?? null;
+                if (!\is_array($list) || \count($list) !== \count($chunk)) {
+                    throw new EngineHttpException(502, sprintf('Lecto %s returned %d translations for %d texts.', $api, \is_array($list) ? \count($list) : 0, \count($chunk)));
+                }
+                foreach (array_values($list) as $k => $t) {
+                    $translated[$positions[$offset + $k]] = (string) $t;
+                }
+                $characters += (int) ($data['translated_characters'] ?? 0);
+                $detected ??= isset($data['from']) ? (string) $data['from'] : null;
             }
-            foreach ($list as $t) {
-                $translated[] = (string) $t;
-            }
-            $characters += (int) ($data['translated_characters'] ?? 0);
-            $detected ??= isset($data['from']) ? (string) $data['from'] : null;
         }
+        ksort($translated);
 
         return new TranslationBatchResult(
-            translatedTexts: $translated,
+            translatedTexts: array_values($translated),
             detectedSource: $detected ?? $req->source,
             meta: [
                 'engine' => $this->name,
+                'api' => $this->api,
                 'translated_characters' => $characters,
-                'requests' => $requests,
+                'requests' => $requests[self::API_V1] + $requests[self::API_V2],
+                'requests_v1' => $requests[self::API_V1],
+                'requests_v2' => $requests[self::API_V2],
             ],
         );
     }

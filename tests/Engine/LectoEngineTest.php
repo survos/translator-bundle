@@ -56,6 +56,36 @@ final class LectoEngineTest extends TestCase
     }
 
     #[Test]
+    public function v1EngineUsesV1AndDropsV2Extras(): void
+    {
+        $calls = [];
+        $engine = new LectoEngine(self::echoServer($calls), 'lecto', api: 'v1');
+        $result = $engine->translateBatch(new TranslationBatchRequest(texts: ['a long description'], source: 'en', target: 'es', extra: ['context' => 'products', 'notes' => ['n']]));
+
+        self::assertSame(['A LONG DESCRIPTION'], $result->translatedTexts);
+        self::assertSame('https://api.lecto.ai/v1/translate/text', $calls[0]['url']);
+        self::assertSame(['texts' => ['a long description'], 'to' => ['es'], 'from' => 'en'], $calls[0]['body']);
+    }
+
+    #[Test]
+    public function v2EngineSendsTextsOverItsLimitThroughV1InOrder(): void
+    {
+        $calls = [];
+        $engine = new LectoEngine(self::echoServer($calls), 'lecto-v2', v2MaxChars: 10);
+        $long = str_repeat('x', 11);
+        $result = $engine->translateBatch(new TranslationBatchRequest(texts: ['spoon', $long, 'fork'], source: 'en', target: 'es', extra: ['context' => 'tags', 'notes' => ['n1', 'n2', 'n3']]));
+
+        self::assertSame(['SPOON', strtoupper($long), 'FORK'], $result->translatedTexts);
+        $byUrl = array_column($calls, 'body', 'url');
+        self::assertSame(['texts' => [$long], 'to' => ['es'], 'from' => 'en'], $byUrl['https://api.lecto.ai/v1/translate/text']);
+        self::assertSame(['spoon', 'fork'], $byUrl['https://api.lecto.ai/v2/translate/text']['texts']);
+        self::assertSame(['n1', 'n3'], $byUrl['https://api.lecto.ai/v2/translate/text']['notes']);
+        self::assertSame('tags', $byUrl['https://api.lecto.ai/v2/translate/text']['context']);
+        self::assertSame(1, $result->meta['requests_v1']);
+        self::assertSame(1, $result->meta['requests_v2']);
+    }
+
+    #[Test]
     public function batchIsPackedUnderThePlanCharacterCapAndKeepsOrder(): void
     {
         $calls = [];

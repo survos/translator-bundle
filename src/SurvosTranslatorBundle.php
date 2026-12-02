@@ -96,6 +96,10 @@ Configure one or more named engines. Examples (commented-out):
       #   fallback: libre_local
 INFO)
                     ->useAttributeAsKey('name')
+                    // Engine names are identifiers ("lecto-v2"): keep them as written. Normalizing
+                    // dashes to underscores here would name the engine service differently from the
+                    // scoped HTTP client prependExtension() registers from the raw config.
+                    ->normalizeKeys(false)
                     ->arrayPrototype()
                         ->children()
                             ->enumNode('type')
@@ -131,6 +135,16 @@ INFO)
                             ->scalarNode('plan')
                                 ->defaultNull()
                                 ->info('DeepL: "free" or "pro" (picks the host when base_uri is not set). Lecto: payg, flexible, sandbox, growth or business (sets the characters per request).')
+                            ->end()
+                            ->enumNode('api')
+                                ->values(['v1', 'v2'])
+                                ->defaultValue('v2')
+                                ->info('Lecto: "v2" (LLM, context-aware, bills +100 chars per request; for short strings such as facets) or "v1" (plain machine translation; for long text).')
+                            ->end()
+                            ->integerNode('v2_max_chars')
+                                ->defaultNull()
+                                ->min(1)
+                                ->info('Lecto api v2: texts longer than this are sent through v1 instead, in the same batch. Null (default) sends everything through v2.')
                             ->end()
                         ->end()
                     ->end()
@@ -305,6 +319,8 @@ INFO)
                         $defaultTtl,
                         (string) $baseUri,
                         $cfg['plan'] ?? null,
+                        $cfg['api'] ?? 'v2',
+                        $cfg['v2_max_chars'] ?? null,
                     ])
                     ->setPublic(false);
             } elseif ('bergamot' === $type) {
