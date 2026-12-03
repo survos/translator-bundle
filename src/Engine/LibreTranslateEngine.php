@@ -43,7 +43,6 @@ final readonly class LibreTranslateEngine implements TranslatorEngineInterface
             'q' => $req->text,
             'source' => $req->source,
             'target' => $req->target,
-            'alternatives' => 3,
             'format' => $req->html ? 'html' : 'text',
         ] + ($this->apiKey ? ['api_key' => $this->apiKey] : []) + $req->extra;
 
@@ -59,31 +58,12 @@ final readonly class LibreTranslateEngine implements TranslatorEngineInterface
 
             return $arr;
         });
-        $translatedText = $data['translatedText'] ?? '';
-        if ($translatedText === $req->text) {
-            if (count($data['alternatives'] ?? [])) {
-                $translatedText = $data['alternatives'][0];
-                // hack to fix this:
-                /*
-                {
-    "alternatives": [
-        "c) calendario",
-        "c) hora",
-        "c) plantilla"
-    ],
-    "detectedLanguage": {
-        "confidence": 90,
-        "language": "en"
-    },
-    "translatedText": "timeline"
-}
-                */
-                $translatedText = trim(preg_replace('/.*?\)/', '', $translatedText));
-            }
-        }
 
+        // Returned as LibreTranslate gave it, including when it is the input unchanged (a known
+        // model limitation, LibreTranslate#399). Deciding what to do about that is the caller's
+        // job; lingua re-sends such texts to a fallback engine.
         return new TranslationResult(
-            translatedText: $translatedText,
+            translatedText: $data['translatedText'] ?? '',
             detectedSource: $data['detectedLanguage']['language'] ?? ('auto' === $req->source ? 'auto' : $req->source),
             meta: ['engine' => $this->name] + array_intersect_key($data, array_flip(['model', 'revision', 'provider', 'profileVersion']))
         );
